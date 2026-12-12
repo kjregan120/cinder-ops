@@ -30,6 +30,18 @@ const _cullBox = new THREE.Box3();
 const _cullMat = new THREE.Matrix4();
 const _cullFrustum = new THREE.Frustum();
 const _cullCand = [];
+
+// Death-fall scratch (Enemy._updateDeath / _updateGun).
+const _deathBox = new THREE.Box3();
+const _deathBox2 = new THREE.Box3();
+const _deathDir = new THREE.Vector3();
+const _deathUp = new THREE.Vector3(0, 1, 0);
+const _deathX = new THREE.Vector3(1, 0, 0);
+const _deathZ = new THREE.Vector3(0, 0, 1);
+const _deathV = new THREE.Vector3();
+const _deathQ = new THREE.Quaternion();
+const _deathQ2 = new THREE.Quaternion();
+const _deathE = new THREE.Euler();
 function aabbHolds(c, p) {
   return p.x >= c.min.x && p.x <= c.max.x && p.y >= c.min.y && p.y <= c.max.y
     && p.z >= c.min.z && p.z <= c.max.z;
@@ -743,6 +755,7 @@ export class Enemy {
       ? spawn.y
       : ((spawn.y > 0.35 || spawn.y === undefined || spawn.y === null) ? 0.12 : spawn.y);
     this.spawnY = planted;
+    this.elevated = !!spawn.elevated;
     this.root.position.set(spawn.x, planted, spawn.z);
     this.root.rotation.y = spawn.yaw;
     this.root.frustumCulled = false;
@@ -881,6 +894,223 @@ export class Enemy {
       if (o.layers) o.layers.enable(0);
     });
     this.root.updateMatrixWorld(true);
+    this._captureRest();
+  }
+
+  /* Snapshot the standing pose so a death can be undone on restart, and
+   * find the floor under the boots (lowest point of the body at rest). */
+  _captureRest() {
+    const knee = (limb) => limb.children.find((c) => c.isGroup);
+    this._joints = [this.hips, this.spine, this.head, this.lShoulder, this.rShoulder,
+      this.lHip, this.rHip, knee(this.lHip), knee(this.rHip), knee(this.lShoulder), knee(this.rShoulder)]
+      .filter(Boolean);
+    this._rest = this._joints.map((j) => ({ p: j.position.clone(), q: j.quaternion.clone() }));
+    this._weaponRest = {
+      parent: this.weapon.parent,
+      p: this.weapon.position.clone(),
+      q: this.weapon.quaternion.clone(),
+      s: this.weapon.scale.clone(),
+    };
+    /* Ground decals (contact shadow, boot AO) are flat discs that only make
+     * sense under a standing body. */
+    this._decals = [];
+    this.root.traverse((o) => { if (o.isMesh && o.renderOrder === 1) this._decals.push(o); });
+    this.floorY = this._bodyMinY();
+    this._death = null;
+  }
+
+  /* Lowest point of the body. With torsoOnly, arms and legs are skipped:
+   * the fall rests the torso on the ground and lets a boot or hand sink a
+   * few centimetres, rather than letting one toe prop the whole body up. */
+  _bodyMinY(torsoOnly = false) {
+    this.root.updateMatrixWorld(true);
+    _deathBox.makeEmpty();
+    const limbs = torsoOnly ? this._joints.slice(3, 7) : null;
+    const skip = (o) => {
+      for (let p = o.parent; p && p !== this.hips; p = p.parent) if (limbs.includes(p)) return true;
+      return false;
+    };
+    this.hips.traverse((o) => {
+      if (!o.isMesh || o.renderOrder === 1 || !o.visible) return;
+      if (limbs && skip(o)) return;
+      if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+      _deathBox2.copy(o.geometry.boundingBox).applyMatrix4(o.matrixWorld);
+      _deathBox.union(_deathBox2);
+    });
+    return _deathBox.min.y;
+  }
+
+  /* Death: a procedural fall instead of a ragdoll. Over ~0.8 s the knees
+   * buckle and the hips sink while the whole body tips over its feet in
+   * the direction the shot travelled, accelerating like a real fall; each
+   * frame the body is lifted just enough that nothing sinks through the
+   * floor, so it ends lying flat. A headshot drops straighter (more knee,
+   * slower tip). The rifle leaves the hands early and falls on its own. */
+  _startDeath(dir, headshot) {
+    const d = _deathDir.set(dir ? dir.x : -Math.sin(this.yaw), 0, dir ? dir.z : -Math.cos(this.yaw));
+    if (d.lengthSq() < 1e-6) d.set(0, 0, 1);
+    d.normalize();
+    /* Fall straight forward (shot from behind) or straight back (from the
+     * front): a body landing on its side props itself up on a shoulder and
+     * a splayed arm. A random swing keeps eight kills from matching. */
+    const fx = -Math.sin(this.yaw);
+    const fz = -Math.cos(this.yaw);
+    const fwd = d.x * fx + d.z * fz >= 0 ? 1 : -1;
+    d.set(fx * fwd, 0, fz * fwd).applyAxisAngle(_deathUp, (Math.random() - 0.5) * 0.5);
+    this._death = {
+      t: 0,
+      dir: d.clone(),
+      axis: new THREE.Vector3().crossVectors(_deathUp, d).normalize(),
+      yawQ: this.root.quaternion.clone(),
+      spin: (Math.random() - 0.5) * 0.7,
+      dur: headshot ? 0.95 : 0.78,
+      knee: headshot ? 1.25 : 0.85,
+      side: Math.random() < 0.5 ? -1 : 1,
+      gunT: headshot ? 0.05 : 0.14,
+      gun: null,
+    };
+    for (const m of this._decals) m.visible = false;
+  }
+
+  _updateDeath(dt) {
+    const s = this._death;
+    if (!s || s.done) {
+      if (s?.gun && !s.gun.rest) this._updateGun(dt);
+      return;
+    }
+    s.t += dt;
+    const k = Math.min(1, s.t / s.dur);
+    /* Buckle fast, then gravity: the tip accelerates (k^2) and lands. */
+    const buckle = 1 - (1 - Math.min(1, k * 2.2)) ** 2;
+    const tip = k * k;
+    const [hips, spine, head, lSh, rSh, lHip, rHip, lKnee, rKnee, lEl, rEl] = this._joints;
+    const rest = this._rest;
+    const bend = (j, i, ax, ang) => j && j.quaternion.copy(rest[i].q).premultiply(_deathQ.setFromAxisAngle(ax, ang));
+    /* The fold has to come out again as he lands, or the bent knees and
+     * waist prop the body up off the floor. */
+    const fold = buckle * (1 - 0.8 * tip);
+    bend(lHip, 5, _deathX, s.knee * 0.75 * fold);
+    bend(rHip, 6, _deathX, s.knee * 0.55 * fold);
+    bend(lKnee, 7, _deathX, -s.knee * 1.3 * fold);
+    bend(rKnee, 8, _deathX, -s.knee * 1.1 * fold);
+    bend(spine, 1, _deathX, 0.45 * buckle * (1 - tip));
+    bend(head, 2, _deathX, 0.5 * buckle * (1 - tip));
+    /* Arms go limp and swing out as the body goes over. */
+    bend(lSh, 3, _deathZ, -0.5 * tip * s.side - 0.4 * buckle);
+    bend(rSh, 4, _deathZ, 0.6 * tip * s.side + 0.3 * buckle);
+    bend(lEl, 9, _deathX, -0.4 * buckle);
+    bend(rEl, 10, _deathX, -0.5 * buckle);
+    /* Late in the fall the limbs leave the standing/rifle pose and go limp:
+     * legs straight and a little apart, arms out by the sides. Without this
+     * the forward stance leg and the rifle arms stick up off the ground. */
+    const limp = THREE.MathUtils.smoothstep(k, 0.35, 1);
+    if (limp > 0) {
+      const lie = (j, x, z) => j && j.quaternion.slerp(_deathQ.setFromEuler(_deathE.set(x, 0, z)), limp);
+      lie(lHip, 0, -0.12);
+      lie(rHip, 0, 0.10);
+      lie(lKnee, -0.08, 0);
+      lie(rKnee, -0.05, 0);
+      lie(lSh, 0, -0.45 - 0.25 * Math.max(0, s.side));
+      lie(rSh, 0, 0.45 + 0.25 * Math.max(0, -s.side));
+      lie(lEl, 0, 0);
+      lie(rEl, 0, 0);
+    }
+    hips.position.copy(rest[0].p);
+    hips.position.y -= 0.32 * buckle;
+    /* Tip over the feet toward the shot, with a little twist. */
+    this.root.quaternion.copy(s.yawQ)
+      .premultiply(_deathQ.setFromAxisAngle(_deathUp, s.spin * tip))
+      .premultiply(_deathQ2.setFromAxisAngle(s.axis, (Math.PI / 2 - 0.06) * tip));
+    this.root.position.y = this.spawnY;
+    /* The torso never goes through the floor; arms and legs may sink up to
+     * 12 cm as he goes over, so a boot can't prop the whole body up. */
+    const lift = Math.max(
+      this.floorY - this._bodyMinY(true),
+      this.floorY - this._bodyMinY() - 0.12 * tip,
+    );
+    if (lift > 0) this.root.position.y += lift;
+
+    if (!s.gun && s.t >= s.gunT) this._dropGun();
+    if (s.gun && !s.gun.rest) this._updateGun(dt);
+    if (k >= 1) s.done = true;
+  }
+
+  _dropGun() {
+    const s = this._death;
+    const w = this.weapon;
+    const scene = this.root.parent;
+    if (!scene) return;
+    scene.attach(w);                     // keep its world pose, leave the hands
+    /* On a balcony the rifle drops where he stands rather than sailing off
+     * the edge (the floor it bounces on is the balcony). */
+    const push = this.elevated ? 0.25 : 0.9 + Math.random() * 0.8;
+    const v = new THREE.Vector3().copy(s.dir).multiplyScalar(push);
+    v.y = 1.2 + Math.random() * 0.8;
+    s.gun = {
+      v,
+      w: new THREE.Vector3((Math.random() - 0.5) * 7, (Math.random() - 0.5) * 5, (Math.random() - 0.5) * 7),
+      contact: 0,
+      rest: false,
+      settleQ: null,
+    };
+  }
+
+  /* Rifle physics: gravity, spin, a couple of damped bounces off the floor,
+   * then it settles lying on its side at its current heading. */
+  _updateGun(dt) {
+    const s = this._death;
+    const gun = s.gun;
+    const w = this.weapon;
+    gun.v.y -= 9.8 * dt;
+    w.position.addScaledVector(gun.v, dt);
+    if (!gun.settleQ) {
+      const ang = gun.w.length() * dt;
+      if (ang > 0) w.quaternion.premultiply(_deathQ.setFromAxisAngle(_deathV.copy(gun.w).normalize(), ang));
+    } else {
+      w.quaternion.slerp(gun.settleQ, Math.min(1, dt * 9));
+    }
+    w.updateMatrixWorld(true);
+    _deathBox.setFromObject(w);
+    const under = this.floorY - _deathBox.min.y;
+    if (under > 0) {
+      w.position.y += under;
+      if (gun.v.y < 0) {
+        gun.contact++;
+        gun.v.y = gun.contact < 3 ? -gun.v.y * 0.28 : 0;
+        gun.v.x *= 0.55;
+        gun.v.z *= 0.55;
+        gun.w.multiplyScalar(0.45);
+        if (!gun.settleQ) {
+          /* Lie on its side along whatever heading it landed at. */
+          _deathV.set(0, 0, -1).applyQuaternion(w.quaternion);
+          const heading = Math.atan2(-_deathV.x, -_deathV.z);
+          gun.settleQ = new THREE.Quaternion().setFromEuler(
+            _deathE.set(0, heading, (Math.random() < 0.5 ? -1 : 1) * Math.PI / 2, 'YXZ'));
+        }
+      }
+      if (gun.contact >= 3 && Math.abs(gun.v.x) + Math.abs(gun.v.z) < 0.05
+        && w.quaternion.angleTo(gun.settleQ) < 0.01) gun.rest = true;
+    }
+  }
+
+  /* Undo a death (restart). */
+  revive() {
+    this.alive = true;
+    this.health = ENEMY_CONFIG.HEALTH;
+    this._death = null;
+    this._rest.forEach((r, i) => {
+      this._joints[i].position.copy(r.p);
+      this._joints[i].quaternion.copy(r.q);
+    });
+    const wr = this._weaponRest;
+    wr.parent.add(this.weapon);
+    this.weapon.position.copy(wr.p);
+    this.weapon.quaternion.copy(wr.q);
+    this.weapon.scale.copy(wr.s);
+    for (const m of this._decals) m.visible = true;
+    this.root.rotation.set(0, this.yaw, 0);
+    this.root.position.y = this.spawnY;
+    this.root.updateMatrixWorld(true);
   }
 
   resetCombat() {
@@ -902,7 +1132,10 @@ export class Enemy {
   }
 
   update(dt, playerPos, canSee, squad) {
-    if (!this.alive) return;
+    if (!this.alive) {
+      this._updateDeath(dt);
+      return;
+    }
     this._idle += dt;
     const b = Math.sin(this._idle * 1.65);
     const s = Math.sin(this._idle * 0.82);
@@ -1038,7 +1271,8 @@ export class Enemy {
     }
   }
 
-  hit(dmg, headshot = false) {
+  /** dir: the shot's travel direction (unit), so the body falls away from it. */
+  hit(dmg, headshot = false, dir = null) {
     if (!this.alive) return false;
     if (this.reactT < 0) this.reactT = 0.14 + Math.random() * 0.16;
     else this.reactT = Math.min(this.reactT, 0.14 + Math.random() * 0.16);
@@ -1046,8 +1280,7 @@ export class Enemy {
     const killed = this.health <= 0;
     if (killed) {
       this.alive = false;
-      this.root.rotation.x = 1.25;
-      this.root.position.y = this.spawnY + 0.03;
+      this._startDeath(dir, headshot);
       gameState.game.kills += 1;
       gameState.game.remaining = Math.max(0, gameState.game.remaining - 1);
     }

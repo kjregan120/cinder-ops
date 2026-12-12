@@ -473,11 +473,11 @@ export class Game {
 
     this.squad.list.forEach((en, i) => {
       const s = snap.enemies[i];
+      en.revive();
       en.alive = s.alive;
       en.health = s.health;
       en.resetCombat();
-      en.root.rotation.x = s.rx;
-      en.root.position.y = s.y;
+      if (!s.alive) en._startDeath(null, false);
     });
     st.game.kills = snap.kills;
     st.game.remaining = snap.remaining;
@@ -766,11 +766,8 @@ export class Game {
     this.setPaused(false);
     this.player.place(0.35, 0, 3.8, 0.06, 0.02);
     for (const e of this.squad.list) {
-      e.alive = true;
-      e.health = 90;
+      e.revive();
       e.resetCombat();
-      e.root.rotation.x = 0;
-      e.root.position.y = e.spawnY;
     }
     gameState.game.remaining = this.squad.list.length;
     this._setHud(false);
