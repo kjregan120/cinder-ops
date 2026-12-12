@@ -118,9 +118,13 @@ export class Game {
     report(0.94, 'Warming shaders…');
     await yieldPaint();
     this.player._applyCamera();
+    /* Draw every soldier while warming so their shaders compile here, not
+     * the first time one steps out from behind a wall mid-fight. */
+    this.squad.cullEnabled = false;
     this.renderOnce();
     this._warmCombatShaders();
     this.renderOnce();
+    this.squad.cullEnabled = true;
     if (!uncapped) this._poseMenuView();
 
     report(1, 'Ready');
@@ -141,10 +145,31 @@ export class Game {
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, TIER.high.dpr));
     this.camera = new THREE.PerspectiveCamera(CAMERA.FOV, 1, CAMERA.NEAR, CAMERA.FAR);
     this.pipeline = new Pipeline(this.renderer, QUALITY[this._quality]);
+    this._keepCulledShadows();
     this.resize();
     addEventListener('resize', () => this.resize());
     this._bindContextLost();
     this._installGpuProbe();
+  }
+
+  /* WebGLRenderer.render() decides what the camera draws (projectObject)
+   * and only then calls shadowMap.render(). Wrapping that call lets the
+   * soldiers hidden by culling sit out the main pass but still cast into
+   * the sun shadow map. Everything else about the shadow pass, including
+   * when it runs, is unchanged. */
+  _keepCulledShadows() {
+    const sm = this.renderer.shadowMap;
+    const draw = sm.render;
+    sm.render = (lights, scene, camera) => {
+      const hidden = this._culledSoldiers;
+      if (!hidden || hidden.length === 0) return draw.call(sm, lights, scene, camera);
+      for (const e of hidden) e.root.visible = true;
+      try {
+        return draw.call(sm, lights, scene, camera);
+      } finally {
+        for (const e of hidden) e.root.visible = false;
+      }
+    };
   }
 
   /* Count real GPU uploads / shader compiles so soak spikes can be
@@ -925,6 +950,12 @@ export class Game {
       c0 = this._gpuProbe.compile;
       l0 = this._gpuProbe.link;
     }
+    /* Soldiers the camera cannot see are hidden for the main pass
+     * (EnemySquad.cullForCamera); _keepCulledShadows puts them back for the
+     * sun-shadow pass, so a shadow around a corner still gives them away. */
+    perf.mark('cull');
+    this._culledSoldiers = this.squad ? this.squad.cullForCamera(this.camera) : null;
+    perf.done('cull');
     perf.mark('render');
     this.pipeline.render(this.scene, this.camera, this._time);
     perf.done('render');

@@ -119,6 +119,11 @@ export class LevelBuilder {
     this.colliders.push({
       min: new THREE.Vector3(x - wx, 0, z - wz),
       max: new THREE.Vector3(x + wx, hy, z + wz),
+      /* The axis-aligned box around a rotated prop (vans, cars) is far
+       * bigger than the prop, so it must not be trusted to hide things
+       * behind it (EnemySquad.cullForCamera). Movement and bullets still
+       * use it as before. */
+      loose: true,
     });
   }
 

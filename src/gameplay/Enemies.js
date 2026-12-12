@@ -21,6 +21,20 @@ const _cands = [];
 
 const AXES = ['x', 'y', 'z'];
 
+// Camera-visibility culling scratch (EnemySquad.cullForCamera).
+const CULL_GRID = [0.04, 0.5, 0.96];
+const _cullEye = new THREE.Vector3();
+const _cullMid = new THREE.Vector3();
+const _cullP = new THREE.Vector3();
+const _cullBox = new THREE.Box3();
+const _cullMat = new THREE.Matrix4();
+const _cullFrustum = new THREE.Frustum();
+const _cullCand = [];
+function aabbHolds(c, p) {
+  return p.x >= c.min.x && p.x <= c.max.x && p.y >= c.min.y && p.y <= c.max.y
+    && p.z >= c.min.z && p.z <= c.max.z;
+}
+
 // Segment a→b versus AABB slab test. Used for enemy muzzle → player eye
 // line-of-sight, so walls and tall cover actually stop bullets.
 function segHitsAabb(a, b, box) {
@@ -1067,6 +1081,79 @@ export class EnemySquad {
       if (segHitsAabb(a, b, c)) return false;
     }
     return true;
+  }
+
+  /* Skip drawing soldiers the camera cannot see.
+   *
+   * Every soldier is ~36 meshes, each with its own material, and they are
+   * all frustumCulled = false, so all eight cost ~300 draw calls every
+   * frame even behind a building or behind the player. Before each frame,
+   * cast segments from the camera to a 3x3x3 grid over each soldier's
+   * bounding box against the same blockers that stop bullets. A soldier is
+   * hidden only when he is outside the view frustum or every segment is
+   * blocked, two checks in a row; any clear segment shows him in the same
+   * frame, so he never pops in late around a corner.
+   *
+   * Conservative by construction: the grid spans the padded box (wider
+   * than the body), low cover (< 0.9 m) never occludes, a blocker holding
+   * the camera or the soldier's centre is ignored (mirrors rayHit's
+   * spawned-in-cover rule). Returns the soldiers hidden this frame;
+   * Game.render keeps them in the sun-shadow pass so their shadows still
+   * fall around corners. */
+  cullForCamera(camera) {
+    const hidden = this._culled || (this._culled = []);
+    hidden.length = 0;
+    if (this.cullEnabled === false) {
+      for (const e of this.list) e.root.visible = true;
+      return hidden;
+    }
+    _cullEye.setFromMatrixPosition(camera.matrixWorld);
+    _cullMat.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+    _cullFrustum.setFromProjectionMatrix(_cullMat);
+    for (const e of this.list) {
+      e.root.updateWorldMatrix(false, true);
+      _cullBox.setFromObject(e.root).expandByScalar(0.1);
+      const seen = _cullFrustum.intersectsBox(_cullBox) && this._boxSeen(_cullEye, _cullBox);
+      e._occluded = seen ? 0 : (e._occluded || 0) + 1;
+      const show = e._occluded < 2;
+      e.root.visible = show;
+      if (!show) hidden.push(e);
+    }
+    return hidden;
+  }
+
+  _boxSeen(eye, box) {
+    const cand = _cullCand;
+    cand.length = 0;
+    box.getCenter(_cullMid);
+    const lx = Math.min(eye.x, box.min.x), hx = Math.max(eye.x, box.max.x);
+    const ly = Math.min(eye.y, box.min.y), hy = Math.max(eye.y, box.max.y);
+    const lz = Math.min(eye.z, box.min.z), hz = Math.max(eye.z, box.max.z);
+    for (const c of this.blockers) {
+      if (c.loose) continue;
+      if (c.max.x < lx || c.min.x > hx || c.max.y < ly || c.min.y > hy
+        || c.max.z < lz || c.min.z > hz) continue;
+      if (aabbHolds(c, eye) || aabbHolds(c, _cullMid)) continue;
+      cand.push(c);
+    }
+    if (cand.length === 0) return true;
+    for (const u of CULL_GRID) {
+      for (const v of CULL_GRID) {
+        for (const w of CULL_GRID) {
+          _cullP.set(
+            box.min.x + (box.max.x - box.min.x) * u,
+            box.min.y + (box.max.y - box.min.y) * v,
+            box.min.z + (box.max.z - box.min.z) * w,
+          );
+          let blocked = false;
+          for (let i = 0; i < cand.length; i++) {
+            if (segHitsAabb(eye, _cullP, cand[i])) { blocked = true; break; }
+          }
+          if (!blocked) return true;
+        }
+      }
+    }
+    return false;
   }
 
   update(dt, playerPos, hostile = true) {
