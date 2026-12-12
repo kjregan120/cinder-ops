@@ -104,7 +104,7 @@ export class Combat {
     }
     if (acc.size) gameState.game.shotsHit += 1;
     for (const [enemy, a] of acc) {
-      enemy.hit(a.dmg, a.headshot);
+      enemy.hit(a.dmg, a.headshot, this._aim);
       if (a.headshot) gameState.game.headshots += 1;
     }
     this.squad._hitsFresh = false;
