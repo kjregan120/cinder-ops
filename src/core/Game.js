@@ -5,6 +5,7 @@ import { gameState } from './GameState.js';
 import { bakeWorldMaterials } from '../gfx/materials.js';
 import { DaySky } from '../render/sky.js';
 import { Pipeline } from '../render/pipeline.js';
+import { DynamicResolution } from '../render/DynamicResolution.js';
 import { LevelBuilder } from '../level/LevelBuilder.js';
 import { InputSystem } from '../systems/InputSystem.js';
 import { VfxSystem } from '../systems/VfxSystem.js';
@@ -22,7 +23,11 @@ const FPS_OPTS = [0, 200, 180, 144, 120, 60];
 const FPS_DEFAULT = 180;
 const FPS_EPS_MS = 0.2;
 const QUALITY_KEY = 'cinder.quality';
-const QUALITY_DEFAULT = 'cinematic';
+/* Competitive by default: Cinematic's 4096 soft shadows, 4x MSAA and full
+ * ambient occlusion want an RTX-class card (README), and most players never
+ * open Settings. Anyone who picks Cinematic keeps it (stored below). */
+const QUALITY_DEFAULT = 'competitive';
+const DYNRES_KEY = 'cinder.dynres';
 
 function loadFpsCap() {
   try {
@@ -30,6 +35,14 @@ function loadFpsCap() {
     if (v === 0 || FPS_OPTS.includes(v)) return v;
   } catch { /* storage unavailable */ }
   return FPS_DEFAULT;
+}
+
+function loadDynRes() {
+  try {
+    const q = new URLSearchParams(location.search).get('dynres');
+    if (q === '0' || q === '1') return q === '1';
+  } catch { /* ignore */ }
+  try { return localStorage.getItem(DYNRES_KEY) !== '0'; } catch { return true; }
 }
 
 function loadQuality() {
@@ -145,6 +158,8 @@ export class Game {
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, TIER.high.dpr));
     this.camera = new THREE.PerspectiveCamera(CAMERA.FOV, 1, CAMERA.NEAR, CAMERA.FAR);
     this.pipeline = new Pipeline(this.renderer, QUALITY[this._quality]);
+    this.dynres = new DynamicResolution(this.renderer, (s) => this.pipeline.setScale(s));
+    this.dynres.setEnabled(loadDynRes());
     this._keepCulledShadows();
     this.resize();
     addEventListener('resize', () => this.resize());
@@ -486,6 +501,8 @@ export class Game {
       getQuality: () => this.getQuality(),
       setQuality: (v) => this.setQuality(v),
       getFps: () => this.fps,
+      getDynRes: () => this.dynres.enabled,
+      setDynRes: (v) => this.setDynRes(v),
     });
   }
 
@@ -606,6 +623,15 @@ export class Game {
   }
 
   getFpsCap() { return this._fpsCap; }
+
+  /* Dynamic resolution on/off (Settings > Resolution). Off renders at full
+   * resolution always. */
+  setDynRes(on, { persist = true } = {}) {
+    this.dynres.setEnabled(on);
+    if (persist) {
+      try { localStorage.setItem(DYNRES_KEY, on ? '1' : '0'); } catch { /* ignore */ }
+    }
+  }
 
   getQuality() { return this._quality; }
 
@@ -1049,12 +1075,16 @@ export class Game {
       this._piI = (this._piI + 1) & 511;
       if (this._piN < 512) this._piN++;
     }
+    const gap = this._lastPresent > 0 ? now - this._lastPresent : 0;
     this._lastPresent = now;
     const raw = this.clock.getDelta();
     const dt = Math.min(raw, 0.05);
     const t0 = now;
     this.step(dt);
+    this.dynres.beginFrame();
     this.render();
+    this.dynres.endFrame();
+    this.dynres.update(dt, gap, this._fpsCap > 0 ? 1000 / this._fpsCap : 0);
     const ft = performance.now() - t0;
     perf.commit(ft);
     this.frameMs += (ft - this.frameMs) * 0.12;

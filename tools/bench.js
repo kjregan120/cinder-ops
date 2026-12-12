@@ -52,6 +52,7 @@ window.bench = async function bench({ frames = 60, quality } = {}) {
   const info = g.info();
   const summary = {
     quality: g.getQuality(),
+    renderScale: g.pipeline.scale || 1,
     canvas: `${g.renderer.domElement.width}x${g.renderer.domElement.height}`,
     lightsSeenByCamera: lights,
     programs: info.programs,

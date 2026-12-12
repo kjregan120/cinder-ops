@@ -665,13 +665,26 @@
         <div>
           <label>Quality</label>
           <div class="quality-row" role="radiogroup" aria-label="Quality">
-            <button type="button" role="radio" data-quality="cinematic" class="on" aria-checked="true">
+            <button type="button" role="radio" data-quality="cinematic">
               Cinematic
               <small>showcase visuals</small>
             </button>
-            <button type="button" role="radio" data-quality="competitive">
+            <button type="button" role="radio" data-quality="competitive" class="on" aria-checked="true">
               Competitive
               <small>max smoothness (200Hz)</small>
+            </button>
+          </div>
+        </div>
+        <div>
+          <label>Resolution</label>
+          <div class="quality-row" role="radiogroup" aria-label="Resolution">
+            <button type="button" role="radio" data-dynres="1" class="on" aria-checked="true">
+              Auto
+              <small>lowers detail to hold the frame rate</small>
+            </button>
+            <button type="button" role="radio" data-dynres="0">
+              Full
+              <small>always native</small>
             </button>
           </div>
         </div>

@@ -12,6 +12,7 @@ uniform float uVignette;
 uniform vec3 uLift;
 uniform vec3 uGain;
 uniform vec2 uResolution;
+uniform vec2 uScreen;   // canvas size: grain stays per screen pixel at any render scale
 uniform vec2 uNearFar;
 uniform mat4 uInvProj;
 uniform mat4 uInvView;
@@ -156,7 +157,7 @@ void main(){
   float r = length(vUv - 0.5);
   col *= 1.0 - uVignette * r * r;
 
-  vec2 gp = vUv * uResolution + vec2(uTime * 37.0, uTime * 19.0);
+  vec2 gp = vUv * uScreen + vec2(uTime * 37.0, uTime * 19.0);
   float grain = hash12(gp) + hash12(gp + 17.3) - 1.0;
   col += grain * 0.006 * (1.0 - smoothstep(0.62, 0.95, luma));
 
@@ -193,6 +194,7 @@ export class Pipeline {
       uLift: { value: new THREE.Vector3(0.092, 0.078, 0.056) },
       uGain: { value: new THREE.Vector3(1.055, 1.032, 0.995) },
       uResolution: { value: new THREE.Vector2(1, 1) },
+      uScreen: { value: new THREE.Vector2(1, 1) },
       uNearFar: { value: new THREE.Vector2(0.04, 220) },
       uInvProj: { value: new THREE.Matrix4() },
       uInvView: { value: new THREE.Matrix4() },
@@ -253,8 +255,26 @@ export class Pipeline {
   }
 
   resize(w, h) {
-    this.target.setSize(w, h);
+    this._fullW = w;
+    this._fullH = h;
+    this._applySize();
+  }
+
+  /* Internal render scale for dynamic resolution (render/DynamicResolution.js).
+   * Only the scene target shrinks; the composite still draws at canvas size
+   * and upsamples it bilinearly. */
+  setScale(s) {
+    this.scale = s;
+    this._applySize();
+  }
+
+  _applySize() {
+    const s = this.scale || 1;
+    const w = Math.max(1, Math.round((this._fullW || 1) * s));
+    const h = Math.max(1, Math.round((this._fullH || 1) * s));
+    if (this.target.width !== w || this.target.height !== h) this.target.setSize(w, h);
     this.uniforms.uResolution.value.set(w, h);
+    this.uniforms.uScreen.value.set(this._fullW || w, this._fullH || h);
   }
 
   render(world, camera, time) {

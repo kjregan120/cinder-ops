@@ -73,6 +73,12 @@ export class Shell {
         this._paintSettings();
       });
     });
+    this.root.querySelectorAll('[data-dynres]').forEach((b) => {
+      b.addEventListener('click', () => {
+        this._settings?.setDynRes?.(b.dataset.dynres === '1');
+        this._paintSettings();
+      });
+    });
   }
 
   on(name, fn) { this._handlers[name] = fn; }
@@ -275,7 +281,13 @@ export class Shell {
       b.classList.toggle('on', on);
       b.setAttribute('aria-checked', on ? 'true' : 'false');
     });
-    const quality = this._settings.getQuality?.() ?? 'cinematic';
+    const dynres = this._settings.getDynRes?.() ?? true;
+    this.root.querySelectorAll('[data-dynres]').forEach((b) => {
+      const on = (b.dataset.dynres === '1') === dynres;
+      b.classList.toggle('on', on);
+      b.setAttribute('aria-checked', on ? 'true' : 'false');
+    });
+    const quality = this._settings.getQuality?.() ?? 'competitive';
     this.root.querySelectorAll('[data-quality]').forEach((b) => {
       const on = b.dataset.quality === quality;
       b.classList.toggle('on', on);

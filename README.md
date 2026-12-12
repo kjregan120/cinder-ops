@@ -113,9 +113,10 @@ From the start menu or pause:
 | Sensitivity | Look speed, 0.2× to 4.0× |
 | Master volume | Synthesised gunfire, hits, footsteps |
 | Quality | **Cinematic** (showcase shadows and MSAA) or **Competitive** (smoother frame) |
+| Resolution | **Auto** (renders the 3D scene at a lower internal resolution when the GPU falls behind, then climbs back) or **Full** |
 | FPS limit | Uncapped, 200, 180, 144, 120, or 60 |
 
-Defaults are Cinematic and a 180 fps cap.
+Defaults are Competitive, Auto resolution and a 180 fps cap.
 
 ![RAID COMPLETE recap](screenshots/extract.jpg)
 
