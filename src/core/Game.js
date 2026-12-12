@@ -131,6 +131,7 @@ export class Game {
     report(0.94, 'Warming shaders…');
     await yieldPaint();
     this.player._applyCamera();
+    await this._compileShadersParallel();
     /* Draw every soldier while warming so their shaders compile here, not
      * the first time one steps out from behind a wall mid-fight. */
     this.squad.cullEnabled = false;
@@ -144,6 +145,30 @@ export class Game {
     await yieldPaint();
   }
 
+  /* First-visit load time is dominated by shader compiles (~100 programs at
+   * ~150 ms each on a GTX 1650 / ANGLE, one after another). compileAsync
+   * hands every material in the scene — hidden guns, soldiers and pooled
+   * VFX included — to the driver at once, and KHR_parallel_shader_compile
+   * lets the browser compile them on background threads. The programs are
+   * built for the pipeline's HDR target, exactly as the scene pass will use
+   * them, so the warm-up renders that follow find them ready. Anything
+   * this misses (shadow depth, runtime-only variants) still compiles in
+   * the warm-up renders as before. */
+  async _compileShadersParallel() {
+    const r = this.renderer;
+    const prev = r.getRenderTarget();
+    try {
+      r.setRenderTarget(this.pipeline.target);
+      const scene = r.compileAsync(this.scene, this.camera);
+      r.setRenderTarget(null);
+      await Promise.all([scene, r.compileAsync(this.pipeline.scene, this.pipeline.cam)]);
+    } catch (err) {
+      console.warn('[cinder] parallel shader compile failed; warming serially', err);
+    } finally {
+      r.setRenderTarget(prev);
+    }
+  }
+
   _initRenderer() {
     this.renderer = new THREE.WebGLRenderer({
       canvas: this.canvas,
@@ -153,8 +178,12 @@ export class Game {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.NoToneMapping;
     this.renderer.shadowMap.enabled = true;
-    /* c28: keep PCFSoft, tighten radius 2.1 -> 1.35 for a crisper sun edge. */
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    /* three r183 deprecates PCFSoftShadowMap and swaps it for PCFShadowMap
+     * on the first shadow pass, so PCF is what has always rendered. Asking
+     * for PCF up front matters for load time: shaders compiled before that
+     * first pass (_compileShadersParallel) were built for the wrong type and
+     * every one was compiled twice. */
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, TIER.high.dpr));
     this.camera = new THREE.PerspectiveCamera(CAMERA.FOV, 1, CAMERA.NEAR, CAMERA.FAR);
     this.pipeline = new Pipeline(this.renderer, QUALITY[this._quality]);

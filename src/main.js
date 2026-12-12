@@ -10,6 +10,13 @@ function wantsAutostart() {
   return /(^|[#&])manual(&|$)/.test(location.hash);
 }
 
+/* ?coldshaders: make every shader source unique for this page load so the
+ * browser's compiled-shader cache misses, the way it does for a first-time
+ * visitor or after an update. For measuring load time only. */
+if (/[?&]coldshaders\b/.test(location.search)) {
+  THREE.ShaderChunk.common = `// cold ${Math.random()}\n${THREE.ShaderChunk.common}`;
+}
+
 async function boot() {
   const shell = new Shell();
   const game = new Game(document.getElementById('view'));
