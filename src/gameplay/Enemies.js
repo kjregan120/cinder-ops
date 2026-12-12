@@ -131,6 +131,23 @@ function std(color, roughness, metalness, mapSet, extras = {}) {
   return mat;
 }
 
+/* One kit for the whole squad. kitFrom() builds ~18 materials, and building
+ * it per soldier gave eight identical copies of each: ~150 extra materials
+ * that three.js had to switch between (and re-upload light uniforms for)
+ * every frame. No soldier mutates its kit, so sharing is safe. If a
+ * per-soldier effect (hit flash, fade) ever needs its own material, clone
+ * just that one material at that point. */
+const _kitCache = new WeakMap();
+function sharedKit(mats) {
+  const key = mats || _kitCache;
+  let kit = _kitCache.get(key);
+  if (!kit) {
+    kit = kitFrom(mats);
+    _kitCache.set(key, kit);
+  }
+  return kit;
+}
+
 function kitFrom(mats) {
   const maps = mats?._maps || {};
   const fabric = maps.fabric || maps.glove;
@@ -723,7 +740,7 @@ export class Enemy {
     this._hitPayload = { dmg: 0, from: this.root.position };
 
     const g = geos;
-    const kit = kitFrom(mats);
+    const kit = sharedKit(mats);
     const cloth = kit.cloth;
     const variant = Math.abs(spawn.seed | 0) % 3;
     this.variant = variant;

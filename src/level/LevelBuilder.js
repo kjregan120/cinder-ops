@@ -14,6 +14,13 @@ const CX = -1;       // Main lane center
 const SUQ_X = 17;    // Suq lane center
 const FAR_W = 17;    // west skyline offset
 const FAR_E = 30;    // east skyline offset (behind the Suq east row)
+/* Daytime fill lights. Every light in the scene is evaluated for every lit
+ * pixel, and its uniforms are re-uploaded on every material switch. The 13
+ * street-lamp spots (0.18 intensity under a full sun) and the four doorway
+ * glows (x0.12) cost ~1 ms of CPU per frame for a contribution that is hard
+ * to see. The lamp lenses and doorway props stay; only the lights go. Set
+ * true to bring them back (e.g. for a dusk or night variant). */
+const LOCAL_FILL_LIGHTS = false;
 
 export class LevelBuilder {
   constructor(scene, mats) {
@@ -126,7 +133,8 @@ export class LevelBuilder {
     return m;
   }
 
-  _point(color, intensity, distance, x, y, z, decay = 2) {
+  _point(color, intensity, distance, x, y, z, decay = 2, essential = false) {
+    if (!essential && !LOCAL_FILL_LIGHTS) return null;
     if (this.lights.length >= 8) return null;
     const l = new THREE.PointLight(color, intensity * 0.12, distance * 0.7, decay);
     l.position.set(x, y, z);
@@ -136,6 +144,7 @@ export class LevelBuilder {
   }
 
   _spot(color, intensity, distance, angle, x, y, z, tx, ty, tz, shadow = false) {
+    if (!shadow && !LOCAL_FILL_LIGHTS) return null;
     if (this.lights.length >= 24) return null;
     const l = new THREE.SpotLight(color, intensity, distance, angle, 0.48, 1.15);
     l.position.set(x, y, z);
@@ -3905,7 +3914,7 @@ export class LevelBuilder {
         0.35 + rng() * 1.55, 0.40 + rng() * 0.75, 0.45 + rng() * 1.25,
       );
     }
-    this._fireLight = this._point(COLORS.FIRE, 2.2, 6.5, fx, 0.95, fz, 1.8);
+    this._fireLight = this._point(COLORS.FIRE, 2.2, 6.5, fx, 0.95, fz, 1.8, true);
   }
 
   _faceWindow(px, y, pz, face, lit, along = 0) {
