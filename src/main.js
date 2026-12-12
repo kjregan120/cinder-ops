@@ -16,8 +16,16 @@ async function boot() {
   game.manual = /(^|[#&])manual(&|$)/.test(location.hash);
   const autostart = wantsAutostart();
 
+  /* Load-phase timing: each progress label marks the start of a phase.
+   * Read window.__loadTimes in the console (or tools/bench.js) to see
+   * where the loader spends its time. Times are ms since navigation. */
+  const loadTimes = [];
+  window.__loadTimes = loadTimes;
   await game.init({
-    onProgress: (p) => shell.setProgress(p.pct, p.label),
+    onProgress: (p) => {
+      loadTimes.push({ label: p.label, t: Math.round(performance.now()) });
+      shell.setProgress(p.pct, p.label);
+    },
     uncapped: autostart,
   });
 
