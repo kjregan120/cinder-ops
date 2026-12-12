@@ -5,6 +5,7 @@ import { gameState } from './GameState.js';
 import { bakeWorldMaterials } from '../gfx/materials.js';
 import { DaySky } from '../render/sky.js';
 import { Pipeline } from '../render/pipeline.js';
+import { DynamicResolution } from '../render/DynamicResolution.js';
 import { LevelBuilder } from '../level/LevelBuilder.js';
 import { InputSystem } from '../systems/InputSystem.js';
 import { VfxSystem } from '../systems/VfxSystem.js';
@@ -22,7 +23,11 @@ const FPS_OPTS = [0, 200, 180, 144, 120, 60];
 const FPS_DEFAULT = 180;
 const FPS_EPS_MS = 0.2;
 const QUALITY_KEY = 'cinder.quality';
-const QUALITY_DEFAULT = 'cinematic';
+/* Competitive by default: Cinematic's 4096 soft shadows, 4x MSAA and full
+ * ambient occlusion want an RTX-class card (README), and most players never
+ * open Settings. Anyone who picks Cinematic keeps it (stored below). */
+const QUALITY_DEFAULT = 'competitive';
+const DYNRES_KEY = 'cinder.dynres';
 
 function loadFpsCap() {
   try {
@@ -30,6 +35,14 @@ function loadFpsCap() {
     if (v === 0 || FPS_OPTS.includes(v)) return v;
   } catch { /* storage unavailable */ }
   return FPS_DEFAULT;
+}
+
+function loadDynRes() {
+  try {
+    const q = new URLSearchParams(location.search).get('dynres');
+    if (q === '0' || q === '1') return q === '1';
+  } catch { /* ignore */ }
+  try { return localStorage.getItem(DYNRES_KEY) !== '0'; } catch { return true; }
 }
 
 function loadQuality() {
@@ -118,13 +131,42 @@ export class Game {
     report(0.94, 'Warming shaders…');
     await yieldPaint();
     this.player._applyCamera();
+    await this._compileShadersParallel();
+    /* Draw every soldier while warming so their shaders compile here, not
+     * the first time one steps out from behind a wall mid-fight. */
+    this.squad.cullEnabled = false;
     this.renderOnce();
     this._warmCombatShaders();
     this.renderOnce();
+    this.squad.cullEnabled = true;
     if (!uncapped) this._poseMenuView();
 
     report(1, 'Ready');
     await yieldPaint();
+  }
+
+  /* First-visit load time is dominated by shader compiles (~100 programs at
+   * ~150 ms each on a GTX 1650 / ANGLE, one after another). compileAsync
+   * hands every material in the scene — hidden guns, soldiers and pooled
+   * VFX included — to the driver at once, and KHR_parallel_shader_compile
+   * lets the browser compile them on background threads. The programs are
+   * built for the pipeline's HDR target, exactly as the scene pass will use
+   * them, so the warm-up renders that follow find them ready. Anything
+   * this misses (shadow depth, runtime-only variants) still compiles in
+   * the warm-up renders as before. */
+  async _compileShadersParallel() {
+    const r = this.renderer;
+    const prev = r.getRenderTarget();
+    try {
+      r.setRenderTarget(this.pipeline.target);
+      const scene = r.compileAsync(this.scene, this.camera);
+      r.setRenderTarget(null);
+      await Promise.all([scene, r.compileAsync(this.pipeline.scene, this.pipeline.cam)]);
+    } catch (err) {
+      console.warn('[cinder] parallel shader compile failed; warming serially', err);
+    } finally {
+      r.setRenderTarget(prev);
+    }
   }
 
   _initRenderer() {
@@ -136,15 +178,42 @@ export class Game {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.NoToneMapping;
     this.renderer.shadowMap.enabled = true;
-    /* c28: keep PCFSoft, tighten radius 2.1 -> 1.35 for a crisper sun edge. */
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    /* three r183 deprecates PCFSoftShadowMap and swaps it for PCFShadowMap
+     * on the first shadow pass, so PCF is what has always rendered. Asking
+     * for PCF up front matters for load time: shaders compiled before that
+     * first pass (_compileShadersParallel) were built for the wrong type and
+     * every one was compiled twice. */
+    this.renderer.shadowMap.type = THREE.PCFShadowMap;
     this.renderer.setPixelRatio(Math.min(devicePixelRatio, TIER.high.dpr));
     this.camera = new THREE.PerspectiveCamera(CAMERA.FOV, 1, CAMERA.NEAR, CAMERA.FAR);
     this.pipeline = new Pipeline(this.renderer, QUALITY[this._quality]);
+    this.dynres = new DynamicResolution(this.renderer, (s) => this.pipeline.setScale(s));
+    this.dynres.setEnabled(loadDynRes());
+    this._keepCulledShadows();
     this.resize();
     addEventListener('resize', () => this.resize());
     this._bindContextLost();
     this._installGpuProbe();
+  }
+
+  /* WebGLRenderer.render() decides what the camera draws (projectObject)
+   * and only then calls shadowMap.render(). Wrapping that call lets the
+   * soldiers hidden by culling sit out the main pass but still cast into
+   * the sun shadow map. Everything else about the shadow pass, including
+   * when it runs, is unchanged. */
+  _keepCulledShadows() {
+    const sm = this.renderer.shadowMap;
+    const draw = sm.render;
+    sm.render = (lights, scene, camera) => {
+      const hidden = this._culledSoldiers;
+      if (!hidden || hidden.length === 0) return draw.call(sm, lights, scene, camera);
+      for (const e of hidden) e.root.visible = true;
+      try {
+        return draw.call(sm, lights, scene, camera);
+      } finally {
+        for (const e of hidden) e.root.visible = false;
+      }
+    };
   }
 
   /* Count real GPU uploads / shader compiles so soak spikes can be
@@ -461,6 +530,8 @@ export class Game {
       getQuality: () => this.getQuality(),
       setQuality: (v) => this.setQuality(v),
       getFps: () => this.fps,
+      getDynRes: () => this.dynres.enabled,
+      setDynRes: (v) => this.setDynRes(v),
     });
   }
 
@@ -581,6 +652,15 @@ export class Game {
   }
 
   getFpsCap() { return this._fpsCap; }
+
+  /* Dynamic resolution on/off (Settings > Resolution). Off renders at full
+   * resolution always. */
+  setDynRes(on, { persist = true } = {}) {
+    this.dynres.setEnabled(on);
+    if (persist) {
+      try { localStorage.setItem(DYNRES_KEY, on ? '1' : '0'); } catch { /* ignore */ }
+    }
+  }
 
   getQuality() { return this._quality; }
 
@@ -925,6 +1005,12 @@ export class Game {
       c0 = this._gpuProbe.compile;
       l0 = this._gpuProbe.link;
     }
+    /* Soldiers the camera cannot see are hidden for the main pass
+     * (EnemySquad.cullForCamera); _keepCulledShadows puts them back for the
+     * sun-shadow pass, so a shadow around a corner still gives them away. */
+    perf.mark('cull');
+    this._culledSoldiers = this.squad ? this.squad.cullForCamera(this.camera) : null;
+    perf.done('cull');
     perf.mark('render');
     this.pipeline.render(this.scene, this.camera, this._time);
     perf.done('render');
@@ -1018,12 +1104,16 @@ export class Game {
       this._piI = (this._piI + 1) & 511;
       if (this._piN < 512) this._piN++;
     }
+    const gap = this._lastPresent > 0 ? now - this._lastPresent : 0;
     this._lastPresent = now;
     const raw = this.clock.getDelta();
     const dt = Math.min(raw, 0.05);
     const t0 = now;
     this.step(dt);
+    this.dynres.beginFrame();
     this.render();
+    this.dynres.endFrame();
+    this.dynres.update(dt, gap, this._fpsCap > 0 ? 1000 / this._fpsCap : 0);
     const ft = performance.now() - t0;
     perf.commit(ft);
     this.frameMs += (ft - this.frameMs) * 0.12;

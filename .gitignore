@@ -5,6 +5,8 @@ refs/
 crops/
 tools/*
 !tools/serve.mjs
+!tools/bench.js
+!tools/cull-check.js
 *.log
 .DS_Store
 3

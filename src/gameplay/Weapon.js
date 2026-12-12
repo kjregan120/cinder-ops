@@ -2068,6 +2068,98 @@ function buildPistol(vm) {
   };
 }
 
+/* ── Aim alignment ──────────────────────────────────────────────────────
+ * Solves each rig's barrel angles from its own geometry instead of by eye,
+ * so the muzzle visibly points at the crosshair.
+ *
+ * Hip: keep the authored hip position; yaw/pitch the gun so the bore line
+ * (through the muzzle flash, along the gun's -Z) passes through the
+ * crosshair point AIM_CONVERGE metres down the camera axis. Any line
+ * parallel to the view axis vanishes at the screen centre, so the barrel
+ * reads as pointing at the target.
+ *
+ * Aim (ADS): centre the gun (x = 0, no yaw or roll), then lower it until
+ * the highest part of its silhouette along the sight line sits ADS_CLEAR
+ * radians under the crosshair, and pitch it so the bore line still meets
+ * the crosshair point. The two depend on each other, so iterate. (The AK's
+ * handguard stands taller than its front post, so a literal notch-to-post
+ * sight line would put steel over the crosshair; the silhouette rule
+ * works for every rig without per-model numbers.)
+ *
+ * Everything is in root space at rest (no sway/kick) with rotation order
+ * YXZ, matching how _applyPose drives this.gun. Change a model and the
+ * pose follows it. */
+const AIM_CONVERGE = 20;     // metres down the crosshair
+const ADS_CLEAR = 0.006;     // rad the silhouette sits below centre (~3 px)
+const HIP_ROLL = -0.04;      // the authored hip cant, kept for style
+const _fitE = new THREE.Euler(0, 0, 0, 'YXZ');
+const _fitM = new THREE.Matrix4();
+const _fitV = new THREE.Vector3();
+
+function fitAimPose(rig, fitAds) {
+  const gun = rig.gun;
+  const s = gun.scale.x;
+  gun.rotation.set(0, 0, 0, 'YXZ');
+  gun.updateMatrixWorld(true);
+  const toGun = new THREE.Matrix4().copy(gun.matrixWorld).invert();
+
+  /* Silhouette points: box corners of every mesh that straddles the gun's
+   * centreline (gloves and side parts off to one side never cover the
+   * crosshair). Gun-local, unscaled. */
+  const pts = [];
+  const box = new THREE.Box3();
+  gun.traverse((o) => {
+    if (!o.isMesh || o === rig.flash || !o.geometry) return;
+    if (!o.geometry.boundingBox) o.geometry.computeBoundingBox();
+    box.copy(o.geometry.boundingBox).applyMatrix4(_fitM.multiplyMatrices(toGun, o.matrixWorld));
+    if (box.min.x > 0.004 || box.max.x < -0.004) return;
+    for (const y of [box.min.y, box.max.y]) {
+      for (const z of [box.min.z, box.max.z]) pts.push(new THREE.Vector3(0, y, z));
+    }
+  });
+  const bore = rig.flash.position.clone();
+
+  /* Bore point in root space for a given root position and rotation. */
+  const boreAt = (pos, rot) => {
+    _fitE.set(rot.x, rot.y, rot.z, 'YXZ');
+    return _fitV.copy(bore).multiplyScalar(s).applyEuler(_fitE).add(pos);
+  };
+  const aimAt = (pos, rot, keepYaw) => {
+    for (let i = 0; i < 6; i++) {
+      const b = boreAt(pos, rot);
+      const vx = -b.x, vy = -b.y, vz = -AIM_CONVERGE - b.z;
+      if (keepYaw) rot.y = Math.atan2(-vx, -vz);
+      rot.x = Math.atan2(vy, Math.hypot(vx, vz));
+    }
+  };
+
+  const hipRot = { x: 0, y: 0, z: HIP_ROLL };
+  aimAt(rig.hip, hipRot, true);
+  rig.hipRot = hipRot;
+
+  if (!fitAds) {
+    rig.aimRot = { ...hipRot };
+    return;
+  }
+  const aimRot = { x: 0, y: 0, z: 0 };
+  const pos = rig.aim;
+  pos.x = 0;
+  const p = new THREE.Vector3();
+  for (let it = 0; it < 6; it++) {
+    _fitE.set(aimRot.x, 0, 0, 'YXZ');
+    let y = Infinity;
+    for (const c of pts) {
+      p.copy(c).multiplyScalar(s).applyEuler(_fitE);
+      const zc = pos.z + p.z;
+      if (zc > -0.02) continue;              // behind or at the eye
+      y = Math.min(y, ADS_CLEAR * zc - p.y); // top edge at -ADS_CLEAR rad
+    }
+    if (Number.isFinite(y)) pos.y = y;
+    aimAt(pos, aimRot, false);
+  }
+  rig.aimRot = aimRot;
+}
+
 /* AK-style trigger guard loop shared by the new builders. */
 function tubeGuard(mat) {
   return tube(
@@ -2127,6 +2219,7 @@ export class Weapon {
       rig.gun.visible = false;
       this.root.add(rig.gun);
     }
+    for (const [id, rig] of Object.entries(this.rigs)) fitAimPose(rig, !WEAPONS[id].zoom.hideViewmodel);
     this.id = 'rifle';
     this.gun = this.rigs.rifle.gun;
     this.muzzle = this.rigs.rifle.flash;
@@ -2242,11 +2335,13 @@ export class Weapon {
     this.root.position.x = THREE.MathUtils.lerp(this.hip.x, this.aim.x, t);
     this.root.position.y = THREE.MathUtils.lerp(this.hip.y, this.aim.y, t);
     this.root.position.z = THREE.MathUtils.lerp(this.hip.z, this.aim.z, t) * k;
-    /* c21 handoff: flatter yaw/pitch so the muzzle stops climbing into the
-     * crosshair (0.12/0.36 → 0.05/0.30 hip; 0.08/0.24 → 0.03/0.22 ads). */
-    this.gun.rotation.z = THREE.MathUtils.lerp(-0.04, -0.02, t);
-    this.gun.rotation.x = THREE.MathUtils.lerp(0.05, 0.03, t);
-    this.gun.rotation.y = THREE.MathUtils.lerp(0.30, 0.22, t);
+    /* Barrel angles come from fitAimPose(): the barrel points through the
+     * crosshair at AIM_CONVERGE metres at hip and when aiming. The old
+     * hand-tuned 0.30 rad hip yaw swung the muzzle ~17° off the crosshair. */
+    const rig = this.rigs[this.id];
+    this.gun.rotation.z = THREE.MathUtils.lerp(rig.hipRot.z, rig.aimRot.z, t);
+    this.gun.rotation.x = THREE.MathUtils.lerp(rig.hipRot.x, rig.aimRot.x, t);
+    this.gun.rotation.y = THREE.MathUtils.lerp(rig.hipRot.y, rig.aimRot.y, t);
     this._placedFov = THREE.MathUtils.clamp(this.camera.fov || CAMERA.FOV, 24, 110);
   }
 
